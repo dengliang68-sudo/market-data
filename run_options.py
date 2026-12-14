@@ -47,12 +47,13 @@ def main():
     if a.skip_if_exists and (REPORTS / f"{d}_opt.md").exists():
         print(f"{d} 的期权报告已存在，跳过。")
         return
-    p = opt.option_panel(days)
+    histories = {}
+    p = opt.option_panel(days, histories=histories)
     bad = opt.check_panel(p)
     if bad:
         sys.exit("错误：关键数据缺失，不生成报告：\n- " + "\n- ".join(bad))
 
-    rules = opt_rules.evaluate(p, days)
+    rules = opt_rules.evaluate(p, days, histories=histories)
     p["rule_signals"] = rules
     opt_rules.append_signal_log(rules)
     L = [f"# ETF 期权数据摘要（{d} 收盘）\n",

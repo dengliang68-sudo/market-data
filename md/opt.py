@@ -14,6 +14,7 @@ from datetime import datetime
 import numpy as np
 import pandas as pd
 
+from .etf_qfq import BASIS, forward_bars
 from .client import DATA, cached_by_date, call
 
 UNDERLYINGS = {
@@ -135,7 +136,7 @@ def trend_state(h: pd.DataFrame) -> dict:
     up = c[last] > ma20[last] > ma60[last] and ma20[last] > ma20[last - 5]
     down = c[last] < ma20[last] < ma60[last] and ma20[last] < ma20[last - 5]
     side = np.sign(c - ma20)
-    crosses = int((side.iloc[-10:].diff().abs() > 0).sum())
+    crosses = int((side.diff().iloc[-10:].abs() > 0).sum())
     state = "上升" if up else "下降" if down else "震荡"
     if crosses >= 3:
         state = "震荡"
@@ -198,7 +199,7 @@ def _months(meta_u: pd.DataFrame, d: str) -> list[str]:
     return m[:2]  # 当月、次月
 
 
-def option_panel(days: list[str]) -> dict:
+def option_panel(days: list[str], *, histories=None) -> dict:
     d = days[-1]
     dt = datetime.strptime(d, "%Y%m%d")
     r = _rate(d)
@@ -214,7 +215,10 @@ def option_panel(days: list[str]) -> dict:
         h = _etf_hist(code, days)
         if len(h) < 65:
             continue
-        ts_ = trend_state(h)
+        adj, events = forward_bars(h, days, code, call("fund_div", ts_code=code))
+        if histories is not None:
+            histories[code] = adj
+        ts_ = trend_state(adj)
         S = ts_["close"]
         mu = meta[(meta.underlying == code)]
         months = _months(mu, d)
@@ -282,6 +286,7 @@ def option_panel(days: list[str]) -> dict:
                                   "cost_per_lot": round(px * 10000, 0)})
         out["underlyings"].append({
             "code": code, "name": f"{nm}（{code[:6]}）", **ts_,
+            "date": d, "price_basis": BASIS, "qfq_events": events,
             "calendar": cal,
             "atm_iv": {m: (round(v * 100, 1) if np.isfinite(v) else None) for m, v in iv.items()},
             "iv_ref_month": ref_m, "iv_pctile_60d": round(pctile, 0) if np.isfinite(pctile) else None,

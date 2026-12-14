@@ -15,7 +15,8 @@ import numpy as np
 import pandas as pd
 
 from backtest import kc50_backtest as K
-from .client import DATA, call
+from .client import DATA
+from .etf_qfq import BASIS
 
 IV_HIST = DATA / "opt_atm_iv_hist.csv"
 RISK = 0.02            # 单笔风险占净值（试运行期 2%，2026-11-09 起；转正后改回 0.03）
@@ -117,15 +118,14 @@ def explain(r, ivp, cfg) -> list[str]:
     return L
 
 
-def evaluate(panel: dict, days: list[str]) -> list[dict]:
+def evaluate(panel: dict, days: list[str], *, histories) -> list[dict]:
     h = update_iv_hist(panel)
     out = []
     for u in panel["underlyings"]:
-        df = call("fund_daily", ts_code=u["code"], start_date=days[0], end_date=days[-1]).sort_values("trade_date")
-        df = df.rename(columns={"pre_close": "prev_close"})[["trade_date", "open", "high", "low", "close", "vol", "prev_close"]]
-        for c in ["open", "high", "low", "close", "vol", "prev_close"]:
-            df[c] = df[c].astype(float)
-        f = K.frame(df.reset_index(drop=True))
+        df = histories[u["code"]]
+        if u["price_basis"] != BASIS or df.trade_date.iloc[-1] != panel["date"]:
+            raise ValueError("ETF basis/date mismatch")
+        f = K.frame(df.copy())
         r = f.iloc[-1].copy()
         ivp = iv_pctile(h, u["code"], panel["date"])
         r["ivp"] = np.nan if ivp is None else ivp
@@ -153,7 +153,7 @@ def evaluate(panel: dict, days: list[str]) -> list[dict]:
         if ivp is not None and ivp >= 90 and r.close < r.ma20 and not any(x["strat"].startswith("R1") for x in res):
             watch.append(f"R1 接近：IV 分位 {ivp:.0f}，≥95 且收盘仍在 20 日线下方即触发")
         why = explain(r, ivp, K.RECOMMENDED)
-        out.append({"why": why, "code": u["code"], "name": u["name"], "date": panel["date"], "close": round(float(r.close), 3),
+        out.append({"price_basis": BASIS, "why": why, "code": u["code"], "name": u["name"], "date": panel["date"], "close": round(float(r.close), 3),
                     "state": r.state, "iv_pctile_250d": ivp,
                     "ma5": round(float(r.ma5), 3), "ma20": round(float(r.ma20), 3), "ma60": round(float(r.ma60), 3),
                     "hi20_close": round(float(r.hi20), 3), "low10": round(float(r.low10), 3),
@@ -164,7 +164,7 @@ def evaluate(panel: dict, days: list[str]) -> list[dict]:
 
 def to_markdown(rows: list[dict]) -> list[str]:
     L = ["\n## 规则信号（推荐规则，含 R1 恐慌反转）\n",
-         "按研究总结《ETF期权买方策略研究总结》2026-11-08 版规则，由回测同一段代码自动判断，收盘价口径。"
+         "按研究总结《ETF期权买方策略研究总结》2026-11-08 版规则，由回测同一段代码自动判断，ETF标的使用前复权日线（现金分红差额法），期权使用原始报价。"
          "品种括号里是标的 ETF 的 6 位代码（只有这 5 只 ETF 的期权在用：510050、510300、510500、588000、159915；"
          "同指数的 159919、159922、588080 等不是本系统的品种）；合约括号里是期权合约的 8 位交易代码，下单时按这个代码找。"
          "**操作：第二天开盘后尽快（9:30–9:45）限价买入表中合约；如果开盘时标的已越过标的止损位，放弃这笔。**"
