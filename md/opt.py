@@ -87,6 +87,10 @@ def _contracts() -> pd.DataFrame:
     b = pd.concat(frames, ignore_index=True)
     b["underlying"] = b["opt_code"].str.replace("OP", "", regex=False)
     b["adjusted"] = pd.to_numeric(b["per_unit"], errors="coerce") != 10000
+    b["adjusted"] |= b["name"].fillna("").str.strip().str.contains(r"[A-Z]$", regex=True)
+    if "symbol" in b:
+        symbol = b.symbol.fillna("").str.strip()
+        b["adjusted"] |= symbol.str.match(r"^\d{6}[CP]\d{4}[A-LN-Z]\d{5}")
     return b
 
 
@@ -206,7 +210,7 @@ def option_panel(days: list[str], *, histories=None) -> dict:
     meta = _contracts()
     od = _opt_daily(days[-61:])
     od["trade_date"] = od["trade_date"].astype(str)
-    full = od.merge(meta[["ts_code", "underlying", "call_put", "exercise_price", "maturity_date", "adjusted", "name"]],
+    full = od.merge(meta[["ts_code", "underlying", "call_put", "exercise_price", "maturity_date", "adjusted", "name", "per_unit"]],
                     on="ts_code", how="inner")
     full["exercise_price"] = full["exercise_price"].astype(float)
 
@@ -267,22 +271,29 @@ def option_panel(days: list[str], *, histories=None) -> dict:
         maxc = oi_by_k[oi_by_k.call_put == "C"].nlargest(1, "oi")
         maxp = oi_by_k[oi_by_k.call_put == "P"].nlargest(1, "oi")
 
-        # 候选合约：剩余 20–45 天的月份；没有的话，把剩余 ≥10 天的月份都列出来，由简报判断
-        cand_ms = [c["maturity"] for c in cal if 20 <= c["days_left"] <= 45] \
-            or [c["maturity"] for c in cal if c["days_left"] >= 10]
+        # 原始报价供已有仓位查收盘，独立于新仓 Delta 与期限筛选。
+        quotes = {x.ts_code: [float(x.close), int(float(x.per_unit)), bool(x.adjusted)]
+                  for x in today.itertuples() if pd.notna(x.close) and float(x.close) > 0
+                  and pd.notna(x.per_unit) and float(x.per_unit) > 0}
+        maturities = sorted(m for m in today.loc[~today.adjusted, "maturity_date"].dropna().unique()
+                            if (datetime.strptime(m, "%Y%m%d") - dt).days >= 20)
+        cand_ms = [m for m in maturities if (datetime.strptime(m, "%Y%m%d") - dt).days <= 45] or maturities[:1]
         cands = []
         for cand_m in cand_ms:
             T = (datetime.strptime(cand_m, "%Y%m%d") - dt).days / 365
             ch = today[(today.maturity_date == cand_m) & (~today.adjusted)]
             for row in ch.itertuples():
-                px = float(row.close) or float(row.settle)
+                if any(pd.isna(v) or not np.isfinite(float(v)) or float(v) <= 0
+                       for v in (row.close, row.vol, row.oi)):
+                    continue
+                px = float(row.close)
                 sig = implied_vol(px, S, row.exercise_price, T, r, row.call_put)
                 dl = bs_delta(S, row.exercise_price, T, r, sig, row.call_put)
                 if np.isfinite(dl) and 0.4 <= abs(dl) <= 0.6:
                     cands.append({"maturity": cand_m, "days_left": (datetime.strptime(cand_m, "%Y%m%d") - dt).days,
                                   "ts_code": row.ts_code, "name": row.name, "cp": "认购" if row.call_put == "C" else "认沽",
                                   "strike": row.exercise_price, "price": px, "iv": round(sig * 100, 1),
-                                  "delta": round(dl, 2), "oi": int(row.oi), "vol": int(row.vol),
+                                  "delta": round(dl, 2), "delta_raw": dl, "unit": 10000, "oi": int(row.oi), "vol": int(row.vol),
                                   "cost_per_lot": round(px * 10000, 0)})
         out["underlyings"].append({
             "code": code, "name": f"{nm}（{code[:6]}）", **ts_,
@@ -295,7 +306,7 @@ def option_panel(days: list[str], *, histories=None) -> dict:
             "pcr_vol": round(pv / cv, 2) if cv else None, "pcr_oi": round(po / co, 2) if co else None,
             "max_oi_call_strike": float(maxc.exercise_price.iloc[0]) if len(maxc) else None,
             "max_oi_put_strike": float(maxp.exercise_price.iloc[0]) if len(maxp) else None,
-            "candidate_months": cand_ms,
+            "candidate_months": cand_ms, "contract_quotes": quotes,
             "candidates": sorted(cands, key=lambda x: (x["maturity"], x["cp"], x["strike"])),
         })
     return out

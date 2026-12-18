@@ -1,7 +1,4 @@
-"""按推荐规则（研究总结 2026-11-08 版，含 R1 恐慌反转）给五个 ETF 出每日信号。
-
-规则本身直接调用回测代码 backtest/kc50_backtest.py 的 signals_v2 和 RECOMMENDED，
-保证每日信号和回测用的是同一套判断。
+"""五只 ETF 的收盘信号。保留原始 signals_v2 的顺序，空缺时再判断 V10、SQ、BR。
 
 IV 分位口径与回测一致：参考月份（剩余 ≥15 天的最近月份）平值认购、认沽 IV 的平均，
 在近 250 个交易日里的分位（至少 120 天数据）。历史保存在 data/opt_atm_iv_hist.csv，
@@ -9,12 +6,13 @@ IV 分位口径与回测一致：参考月份（剩余 ≥15 天的最近月份�
 """
 from __future__ import annotations
 
-import math
+from decimal import Decimal, ROUND_DOWN
 
 import numpy as np
 import pandas as pd
 
 from backtest import kc50_backtest as K
+from . import opt_extensions as ext
 from .client import DATA
 from .etf_qfq import BASIS
 
@@ -30,19 +28,21 @@ def update_iv_hist(panel: dict) -> pd.DataFrame:
     for u in panel["underlyings"]:
         ser = dict(u.get("iv_series_60d") or {})
         now = u["atm_iv"].get(u["iv_ref_month"])
-        if now is not None:
+        if now is not None and panel["date"] not in ser:
             ser[panel["date"]] = now
         new += [{"trade_date": d, "code": u["code"], "atm_iv": v} for d, v in ser.items()]
     if new:
         n = pd.DataFrame(new)
-        key = set(zip(n.trade_date, n.code))
-        h = h[[(d, c) not in key for d, c in zip(h.trade_date, h.code)]]
-        h = pd.concat([h, n], ignore_index=True).sort_values(["code", "trade_date"])
+        # 今天的数据按交易日幂等更新。历史只填空缺，不用今天的利率重写之前的 IV。
+        h = pd.concat([h.loc[h.trade_date != panel["date"]], n], ignore_index=True)
+        h = h.drop_duplicates(["trade_date", "code"], keep="first").sort_values(["code", "trade_date"])
         h.to_csv(IV_HIST, index=False)
     return h
 
 
 def iv_pctile(h: pd.DataFrame, code: str, d: str) -> float | None:
+    if not ((h.code == code) & (h.trade_date == d)).any():
+        return None
     s = h[(h.code == code) & (h.trade_date <= d)].sort_values("trade_date").atm_iv.astype(float).tail(250)
     if len(s) < 120 or s.iloc[-1] != s.iloc[-1]:
         return None
@@ -51,13 +51,20 @@ def iv_pctile(h: pd.DataFrame, code: str, d: str) -> float | None:
 
 def _pick(cands: list[dict], cp: str) -> dict | None:
     """和回测 pick_contract 一致：优先剩余 20–45 天的月份，没有就取更远的下一个月份；Delta 最接近 0.5。"""
-    c = [x for x in cands if x["cp"] == cp and x["vol"] > 0 and x["oi"] > 0]
+    c = [x for x in cands if x["cp"] == cp and x["vol"] > 0 and x["oi"] > 0 and x["price"] > 0 and x.get("unit") == 10000]
     inwin = sorted({x["maturity"] for x in c if 20 <= x["days_left"] <= 45})
     later = sorted({x["maturity"] for x in c if x["days_left"] > 45})
     mt = inwin[0] if inwin else (later[0] if later else None)
     if mt is None:
         return None
-    return min((x for x in c if x["maturity"] == mt), key=lambda x: abs(abs(x["delta"]) - 0.5))
+    return min((x for x in c if x["maturity"] == mt), key=lambda x: abs(abs(x.get("delta_raw", x["delta"])) - 0.5))
+
+
+def entry_plan(ct, stop_pct):
+    cap = (Decimal(str(ct["price"])) * Decimal("1.2")).quantize(Decimal("0.0001"), rounding=ROUND_DOWN)
+    risk = cap * ct["unit"] * Decimal(str(stop_pct))
+    return dict(limit_price=float(cap), loss_per_lot=float(risk),
+                lots_demo=int(Decimal(DEMO_EQUITY) * Decimal(str(RISK)) // risk))
 
 
 def _chk(items):
@@ -89,7 +96,8 @@ def explain(r, ivp, cfg) -> list[str]:
                             (c > r.hi20, f"收盘 {f(c)} 需突破前 20 日最高收盘 {f(r.hi20)}"), (bool(r.fresh_up), "需是第一次突破"),
                             (vr >= vm, f"量比 {vr:.2f}（需 ≥{vm}）")]),
             ("L3 回调上车", [(r.state == "上升", f"需上升趋势（现在：{r.state}）"), (bool(r.touch_up), "需回踩到 20 日线附近"),
-                            (c > r.open and c > r.prev_close, "需收阳且收盘高于昨收")]),
+                            (c > r.open and c > r.prev_close, "需收阳且收盘高于昨收"),
+                            (r.max20 - c >= 2 * (c - min(r.low5, c - a)) > 0, "前高空间须至少为止损距离的两倍")]),
         ]
         for name, items in rules:
             ok, bad = _chk(items)
@@ -125,25 +133,34 @@ def evaluate(panel: dict, days: list[str], *, histories) -> list[dict]:
         df = histories[u["code"]]
         if u["price_basis"] != BASIS or df.trade_date.iloc[-1] != panel["date"]:
             raise ValueError("ETF basis/date mismatch")
+        active = panel["date"] >= ext.EFFECTIVE
+        if active and (len(df) < ext.MIN_BARS or list(df.trade_date) != list(days)):
+            raise ValueError(f"{u['code']}: insufficient history for SQ")
         f = K.frame(df.copy())
+        if active:
+            f = ext.add_features(f)
         r = f.iloc[-1].copy()
         ivp = iv_pctile(h, u["code"], panel["date"])
         r["ivp"] = np.nan if ivp is None else ivp
         sigs = K.signals_v2(r, K.RECOMMENDED["pullback"], K.RECOMMENDED)
+        if active:
+            sigs = ext.extended_signals(r, sigs)
         res = []
         for s in sigs:
             item = {"strat": s["strat"], "dir": "看涨" if s["dir"] > 0 else "看跌",
                     "u_stop": round(float(s["stop"]), 3), "u_target": round(float(s["target"]), 3)}
-            if s["dir"] < 0 and ivp is not None and ivp >= 70:
+            item.update(ext.metadata(s["strat"], u["code"]), u_stop_exact=float(s["stop"]),
+                        u_target_exact=float(s["target"]))
+            if s["dir"] < 0 and ivp is None:
+                item["action"] = "放弃：缺少有效 IV 分位"
+            elif s["dir"] < 0 and ivp >= 70:
                 item["action"] = f"放弃：IV 分位 {ivp:.0f} ≥ 70，做空信号不做"
             else:
                 stop_pct = 0.4 if s["strat"].startswith(("L1", "L2", "S2")) else (0.6 if s["dir"] < 0 else 0.5)
                 ct = _pick(u["candidates"], "认购" if s["dir"] > 0 else "认沽")
                 item["opt_stop_pct"] = stop_pct
                 if ct:
-                    per = ct["price"] * 10000 * stop_pct
-                    item.update(contract=ct, loss_per_lot=round(per), lots_demo=math.floor(DEMO_EQUITY * RISK / per),
-                                action="开仓")
+                    item.update(contract=ct, **entry_plan(ct, stop_pct), action="开仓")
                 else:
                     item["action"] = "没有符合条件的合约，按规则不开"
             res.append(item)
@@ -153,7 +170,16 @@ def evaluate(panel: dict, days: list[str], *, histories) -> list[dict]:
         if ivp is not None and ivp >= 90 and r.close < r.ma20 and not any(x["strat"].startswith("R1") for x in res):
             watch.append(f"R1 接近：IV 分位 {ivp:.0f}，≥95 且收盘仍在 20 日线下方即触发")
         why = explain(r, ivp, K.RECOMMENDED)
-        out.append({"price_basis": BASIS, "why": why, "code": u["code"], "name": u["name"], "date": panel["date"], "close": round(float(r.close), 3),
+        extra = {}
+        if active:
+            extra = ext.diagnostics(r, len(df))
+            matched = "、".join(extra["matched_before_priority"]) or "无"
+            why += [f"- V10 看首次突破和量比 1.0 至不足 1.2，今日量比 {r.vol/r.vol20_prev:.3f}。",
+                    f"- SQ 昨日带宽处在低四分位 {'是' if r.narrow else '否'}，今日上穿上轨 {'是' if r.crossbb else '否'}。",
+                    f"- BR 震荡回归，20 日效率 {r.eff:.3f}，MA20 五日变化为 {r.flatslope:.3f} 倍 ATR。",
+                    f"- 优先级筛选前符合条件的新增信号为 {matched}。只采用信号表的最终结果。"]
+        out.append({"price_basis": BASIS, "strategy_version": ext.VERSION if active else "v2",
+                    **extra, "why": why, "code": u["code"], "name": u["name"], "date": panel["date"], "close": round(float(r.close), 3),
                     "state": r.state, "iv_pctile_250d": ivp,
                     "ma5": round(float(r.ma5), 3), "ma20": round(float(r.ma20), 3), "ma60": round(float(r.ma60), 3),
                     "hi20_close": round(float(r.hi20), 3), "low10": round(float(r.low10), 3),
@@ -163,64 +189,44 @@ def evaluate(panel: dict, days: list[str], *, histories) -> list[dict]:
 
 
 def to_markdown(rows: list[dict]) -> list[str]:
-    L = ["\n## 规则信号（推荐规则，含 R1 恐慌反转）\n",
-         "按研究总结《ETF期权买方策略研究总结》2026-11-08 版规则，由回测同一段代码自动判断，ETF标的使用前复权日线（现金分红差额法），期权使用原始报价。"
-         "品种括号里是标的 ETF 的 6 位代码（只有这 5 只 ETF 的期权在用：510050、510300、510500、588000、159915；"
-         "同指数的 159919、159922、588080 等不是本系统的品种）；合约括号里是期权合约的 8 位交易代码，下单时按这个代码找。"
-         "**操作：第二天开盘后尽快（9:30–9:45）限价买入表中合约；如果开盘时标的已越过标的止损位，放弃这笔。**"
-         "反手（R1 遇到同品种空单）也在第二天开盘先平空、再买认购。"
-         f"张数举例按净值 {DEMO_EQUITY//10000} 万、单笔风险 {RISK*100:.0f}% 计算：张数 = 净值 × {RISK*100:.0f}% ÷（权利金 × 10000 × 权利金止损比例），实际按自己的净值重算。\n",
-         "| 品种 | 收盘 | 趋势 | IV 250日分位 | 今日信号 | 处理 | 标的止损 / 目标 | 合约 | 每张最大亏损 | 10万举例张数 |",
-         "|---|---|---|---|---|---|---|---|---|---|"]
+    active = rows[0]["strategy_version"] == ext.VERSION
+    lines = ["\n## 规则信号 · " + rows[0]["strategy_version"] + "\n",
+             "标的用前复权日线，期权用真实报价。信号表只列候选，须再核持仓、挂单和风险额度。"]
+    if active:
+        lines += ["同一标的依次取原信号、V10、SQ、BR。跨标的先原信号，再 V10 与 SQ 同级，最后 BR。"
+                  "同级按科创50、创业板、500、300、50排序。只有 R1 允许按原规则反手。",
+                  "BR 为正式信号。实际成交日算第 1 个交易日。认购标的收盘达到或高于当日 MA20，"
+                  "认沽标的收盘达到或低于当日 MA20，或第 3 个交易日收盘，以先到者为准，次交易日开盘平全部余仓。"
+                  "全平优先，已成交数量不重复处理。"]
+    lines += ["仅次交易日全天有效。最高买价为同一合约收盘价乘 1.20，向下取至 0.0001。"
+              "开盘或等待时标的触及止损即放弃或撤掉未成交部分，不再重挂。"
+              "示例以 10 万元净值、2% 风险按限价计算，单张计划风险不含跳空和费用，不足一张放弃。\n",
+              "| 标的 | 收盘 | 状态 | IV分位 | 信号 | 处理 | 标的止损 / 目标 | 合约及昨收 | 限价 | 权利金止损 | 单张计划风险 | 示例张数 |",
+              "|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
+        head = f"| {r['name']} | {r['close']} | {r['state']} | {r['iv_pctile_250d']} |"
         if not r["signals"]:
-            L.append(f"| {r['name']} | {r['close']} | {r['state']} | {r['iv_pctile_250d']} | 无 | — | — | — | — | — |")
+            lines.append(head + " 无 | — | — | — | — | — | — | — |")
         for s in r["signals"]:
             ct = s.get("contract")
-            cts = f"{ct['name']}（{ct['ts_code']}，{ct['price']}，Delta {ct['delta']}，剩 {ct['days_left']} 天）" if ct else "—"
-            L.append(f"| {r['name']} | {r['close']} | {r['state']} | {r['iv_pctile_250d']} | {s['dir']} {s['strat']} | {s['action']} | "
-                     f"{s['u_stop']} / {s['u_target']} | {cts} | {s.get('loss_per_lot', '—')} | {s.get('lots_demo', '—')} |")
-    plans = [(r, s) for r in rows for s in r["signals"] if s.get("action") == "开仓" and s.get("contract")]
-    if plans:
-        L.append("\n### 开仓计划：止损和首次平一半的点位\n")
-        L.append("权利金价格按信号日收盘价估算，实际以你的成交价为准（止损价 = 成交价 ×（1 − 止损比例），+50% 价 = 成交价 × 1.5）。\n")
-        for r, s in plans:
-            ct = s["contract"]
-            px, sp = ct["price"], s["opt_stop_pct"]
-            up = s["dir"] == "看涨"
-            L += [f"**{r['name']} {s['dir']} {s['strat']}**：买 {ct['name']}（{ct['ts_code']}）",
-                  f"- 止损（任一触发就全平）：权利金跌到约 {px*(1-sp):.4f}（−{int(sp*100)}%，盘中条件单）；"
-                  f"或标的收盘{'跌破' if up else '站上'} {s['u_stop']}（第二天开盘平）。",
-                  f"- 首次平一半（两个条件谁先到用谁，只做一次）：① 权利金涨到约 {px*1.5:.4f}（+50%，盘中条件单）；"
-                  f"② 标的收盘{'到达' if up else '跌到'} {s['u_target']}（2:1 目标，第二天开盘平）。平完一半后，剩下一半的止损提到成交价（保本），"
-                  f"之后{'标的收盘跌破 5 日线' if up else '一半站上 5 日线、一半站上 20 日线'}再平。"
-                  + (f"**按 {DEMO_EQUITY//10000} 万 × {RISK*100:.0f}% 只能买 1 张：到这个点位时不卖，只把止损提到成交价（保本）**，之后按上面的跟踪规则一次性平掉。"
-                     if s.get("lots_demo") == 1 else ""),
-                  "- 为什么在这里平一半：回测 226 笔里，108 笔先到 +50%，这些交易 88% 最终赚钱；没到平一半点位的 116 笔只有 4% 赚钱。"
-                  "先兑现一半锁住利润、剩余保本，这笔交易基本就不会亏了，剩下一半再去博趋势。"
-                  "2:1 目标是\"赚到两倍止损距离\"的位置，实际很少先于 +50% 到达（226 笔里只有 2 笔），主要作为标的走势的参考线。",
-                  ""]
-    L.append("\n### 每个品种：为什么买 / 为什么不买\n")
+            desc = f"{ct['name']}（{ct['ts_code']}）{ct['price']:.4f}" if ct else "—"
+            cap = f"{s['limit_price']:.4f}" if ct else "—"
+            pct = f"{s['opt_stop_pct']:.0%}" if ct else "—"
+            action = "开仓候选" if ct else s["action"]
+            lines.append(head + f" {s['dir']} {s['strat']} | {action} | {s['u_stop_exact']:.6f} / "
+                         f"{s['u_target_exact']:.6f} | {desc} | {cap} | {pct} | "
+                         f"{s.get('loss_per_lot', '—')} | {s.get('lots_demo', '—')} |")
+    lines += ["\n### 持仓管理\n",
+              "初始权利金止损按实际成交价 P 计算。合约收盘 C ≥ 1.5P 才首次激活次日保护。"
+              "保护价取原线和 C−0.10P 的较大值，向下取至 0.0001，只升不降，不设 50% 保底。"
+              "次交易日盘中严格跌破固定线才首次减半，张数向下取整。标的收盘达目标则次交易日开盘首次减半。"
+              "两者只执行一次，余仓提至成本。仅一张时只转保本跟踪。原标的止损、时间、跟踪及到期规则继续适用。",
+              "\n### 各标的判断\n"]
     for r in rows:
-        acts = [s for s in r["signals"] if s.get("action") == "开仓"]
-        if acts:
-            head = f"**结论：开仓 {acts[0]['dir']} {acts[0]['strat']}**"
-        elif r["signals"]:
-            head = f"**结论：有信号但不做——{r['signals'][0]['action']}**"
-        else:
-            head = "**结论：今天没有信号，不开仓**"
-        L.append(f"**{r['name']}**（收盘 {r['close']}，趋势 {r['state']}，IV 250日分位 {r['iv_pctile_250d']}）　{head}\n")
-        L += r["why"] + [""]
-    L += ["\n### 关键价位与持仓跟踪\n",
-          "所有按收盘价判断的出场（多单跟踪阶段收盘跌破 5 日线、空单站上 5 日/20 日线、标的收盘越过止损位、第 5 天时间止损、标的收盘到 2:1 目标平一半）都在第二天开盘执行。"
-          "权利金止损和权利金 +50% 平一半是盘中价格，建议在券商设条件单。",
-          "\n| 品种 | 5日线 | 20日线 | 60日线 | 前20日最高收盘（突破位） | 前10日最低（平台） | ATR | 允许做空（60日线向下） | 偏离过滤（多/空） | 观察 |",
-          "|---|---|---|---|---|---|---|---|---|---|"]
-    for r in rows:
-        L.append(f"| {r['name']} | {r['ma5']} | {r['ma20']} | {r['ma60']} | {r['hi20_close']} | {r['low10']} | {r['atr']} | "
-                 f"{'是' if r['short_allowed'] else '否'} | {'是' if r['ext_up'] else '否'} / {'是' if r['ext_dn'] else '否'} | "
-                 f"{'；'.join(r['watch']) or '—'} |")
-    return L
+        lines += [f"**{r['name']}**　MA5 {r['ma5']}，MA20 {r.get('ma20_exact', r['ma20']):.6f}，"
+                  f"MA60 {r['ma60']}，ATR {r['atr']}，前20日最高收盘 {r['hi20_close']}，前10日低点 {r['low10']}。",
+                  *r["why"], *r["watch"], ""]
+    return lines
 
 
 SIGNAL_LOG = DATA.parent / "reports" / "opt_signal_log.csv"
@@ -237,12 +243,13 @@ def append_signal_log(rows: list[dict]) -> None:
                          "u_stop": s["u_stop"], "u_target": s["u_target"], "iv_pctile_250d": r["iv_pctile_250d"],
                          "contract": ct.get("ts_code"), "contract_name": ct.get("name"), "opt_close": ct.get("price"),
                          "opt_stop_pct": s.get("opt_stop_pct"), "loss_per_lot": s.get("loss_per_lot"),
-                         "lots_demo_10w": s.get("lots_demo")})
-    old = pd.read_csv(SIGNAL_LOG, dtype={"signal_date": str}) if SIGNAL_LOG.exists() else pd.DataFrame()
+                         "lots_demo_10w": s.get("lots_demo"), "strategy_version": r["strategy_version"],
+                         **{k: s.get(k) for k in ("strategy_id", "priority", "etf_rank", "exit_policy",
+                                                 "limit_price", "u_stop_exact", "u_target_exact")}})
+    old = pd.read_csv(SIGNAL_LOG, dtype={"signal_date": str, "contract": str, "code": str}) if SIGNAL_LOG.exists() else pd.DataFrame()
     day = rows[0]["date"] if rows else None
     if len(old) and day:
         old = old[old.signal_date != day]
     new = pd.concat([old, pd.DataFrame(recs)], ignore_index=True)
-    if len(new):
+    if len(new.columns):
         new.to_csv(SIGNAL_LOG, index=False, encoding="utf-8-sig")
-

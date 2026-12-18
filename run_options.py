@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from md import opt, opt_rules  # noqa: E402
+from md import opt_extensions as ext
 from md.client import trade_days  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
@@ -30,21 +31,43 @@ REPORTS = ROOT / "reports"
 REPORTS.mkdir(exist_ok=True)
 
 
+def complete(d):
+    try:
+        md = (REPORTS / f"{d}_opt.md").read_text(encoding="utf-8")
+        p = json.loads((REPORTS / f"{d}_opt.json").read_text(encoding="utf-8"))
+        if p.get("date") != d or d not in md:
+            return False
+        for key in ("underlyings", "rule_signals"):
+            rows = p[key]
+            if len(rows) != len(opt.UNDERLYINGS) or {u["code"] for u in rows} != set(opt.UNDERLYINGS):
+                return False
+            if d >= ext.EFFECTIVE and any(u["date"] != d or u["price_basis"] != opt_rules.BASIS for u in rows):
+                return False
+        return d < ext.EFFECTIVE or (ext.VERSION in md and p.get("strategy_version") == ext.VERSION and
+                                      all(x["strategy_version"] == ext.VERSION and x["history_bars"] >= ext.MIN_BARS
+                                          and isinstance(x["signals"], list) and "br_exit_call" in x and "br_exit_put" in x
+                                          for x in p["rule_signals"]))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--date", help="A股交易日 YYYYMMDD（默认最近交易日）")
     ap.add_argument("--skip-if-exists", action="store_true", help="该交易日的报告已存在就直接退出（定时补跑用）")
     a = ap.parse_args()
-    days = trade_days(130, end=a.date or None)
+    days = trade_days(180, end=a.date or None)
+    if not days or (a.date and days[-1] != a.date):
+        sys.exit("错误：指定日期不是已确认的交易日。")
     if not opt.day_ready(days[-1]):
         if a.date:
             sys.exit(f"错误：{days[-1]} 的期权或 ETF 日线还没有数据，不能生成报告。")
         print(f"提示：{days[-1]} 的收盘数据还没出来（可能是开盘前运行），退回上一个交易日 {days[-2]}。")
-        days = trade_days(130, end=days[-2])
+        days = trade_days(180, end=days[-2])
         if not opt.day_ready(days[-1]):
             sys.exit(f"错误：{days[-1]} 的期权或 ETF 日线也没有数据，不能生成报告。")
     d = days[-1]
-    if a.skip_if_exists and (REPORTS / f"{d}_opt.md").exists():
+    if a.skip_if_exists and complete(d):
         print(f"{d} 的期权报告已存在，跳过。")
         return
     histories = {}
@@ -55,13 +78,15 @@ def main():
 
     rules = opt_rules.evaluate(p, days, histories=histories)
     p["rule_signals"] = rules
+    p["strategy_version"] = rules[0]["strategy_version"]
+    p["quote_format"] = "contract_quotes[ts_code] = [close, unit, adjusted]"
     opt_rules.append_signal_log(rules)
     L = [f"# ETF 期权数据摘要（{d} 收盘）\n",
          f"生成时间 {datetime.now().strftime('%Y-%m-%d %H:%M')}；数据来自 Tushare，IV 和 Delta 按 Black-Scholes 用收盘价计算"
          f"（无风险利率 Shibor 3M = {p['rate']}%），未经人工核对。\n",
          *opt_rules.to_markdown(rules),
          "\n## 品种状态\n",
-         "| 品种 | 收盘 | 涨跌% | 趋势 | MA20 | MA60 | MA20 5日斜率% | 10日穿越20日线次数 | 前20日最高/最低收盘 | 量比 | 触发 |",
+         "| 品种 | 收盘 | 涨跌% | 趋势 | MA20 | MA60 | MA20 5日斜率% | 10日穿越20日线次数 | 前20日最高/最低收盘 | 量比 | 行情描述（非交易信号） |",
          "|---|---|---|---|---|---|---|---|---|---|---|"]
     for u in p["underlyings"]:
         L.append(f"| {u['name']} | {u['close']} | {u['pct']} | **{u['state']}** | {u['ma20']} | {u['ma60']} | {u['ma20_slope5']} | "
@@ -81,8 +106,8 @@ def main():
             L.append(f"| {u['name']} | {c['maturity']} | {c['days_left']} | {c['note']} |")
 
     L.append("\n## 候选合约（Delta 0.4–0.6，已排除分红调整合约）\n")
-    L.append("优先列剩余 20–45 天的月份；没有符合的月份时，列出所有剩余 ≥10 天的月份，由简报按指引取舍。"
-             "只列出合约数据，是否交易要看趋势状态和触发条件：上升趋势只看认购，下降趋势只看认沽，震荡不做买方。\n")
+    L.append("优先取剩余 20–45 天，否则取后续最近月份。仅使用真实正收盘、成交及持仓量为正的标准合约，"
+             "按未舍入的绝对 Delta 与 0.5 的差距选取。是否入选以规则信号为准。\n")
     for u in p["underlyings"]:
         L.append(f"\n### {u['name']}（趋势：{u['state']}；月份：{'、'.join(u['candidate_months'])}）\n")
         if not u["candidates"]:
@@ -96,7 +121,7 @@ def main():
 
     text = "\n".join(L) + "\n"
     (REPORTS / f"{d}_opt.md").write_text(text, encoding="utf-8")
-    (REPORTS / f"{d}_opt.json").write_text(json.dumps(p, ensure_ascii=False, default=str, indent=1), encoding="utf-8")
+    (REPORTS / f"{d}_opt.json").write_text(json.dumps(p, ensure_ascii=False, default=str, allow_nan=False, separators=(",", ":")), encoding="utf-8")
     print(text)
 
 
