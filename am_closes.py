@@ -1,5 +1,6 @@
 """Collect the last completed US cash session for the morning report only."""
 import csv
+import zipfile
 import datetime as dt
 import io
 import json
@@ -80,9 +81,40 @@ def fetch(k,s,end):
     if s=="Tencent" and k=="SPX":sym="INX"
     return parse(k,s,get(URL[s].format(sym)))
 
+def bundle(raw,days):
+    # FRED may split a multi-series response by frequency. Read in memory only.
+    result={k:{} for k in FRED}
+    if raw.startswith(b"PK"):
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            members=[f for f in archive.infolist() if f.filename.endswith(".csv")]
+            if len(members)>8 or sum(f.file_size for f in members)>8000000:
+                raise ValueError("Invalid FRED bundle")
+            parts=[archive.read(f) for f in members]
+    else:
+        parts=[raw]
+    for part in parts:
+        for row in csv.DictReader(io.StringIO(part.decode("utf-8-sig"))):
+            day=row["observation_date"]
+            if not days[0]<=day<=days[-1]:continue
+            for k,field in FRED.items():
+                value=row.get(field)
+                if value not in (None,"",".","NA"):
+                    v=float(value)
+                    if math.isfinite(v) and v>0:result[k][day]=round(v,2)
+    return result
+
+def fred_batch(days):
+    try:
+        rsp=requests.get(URL["FRED"].format(",".join(FRED.values())),timeout=(5,20))
+        rsp.raise_for_status()
+        return bundle(rsp.content,days)
+    except Exception as e:
+        print("FRED combined request unavailable",type(e).__name__)
+        return {k:{} for k in FRED}
+
 def collect(days):
-    wanted=[(k,s) for k,primary in PRIMARY.items() for s in (primary,"Yahoo","FRED")]
-    wanted.extend([("SPX","Tencent"),("NDX","Tencent"),("US10Y","FRED")])
+    wanted=[(k,s) for k,primary in PRIMARY.items() for s in (primary,"Yahoo")]
+    wanted.extend([("SPX","Tencent"),("NDX","Tencent")])
     data={k:{} for k in FRED}
     def work(pair):
         k,s=pair
@@ -92,10 +124,18 @@ def collect(days):
         except Exception as e:
             print("Unavailable",k,s,type(e).__name__,flush=True)
             return {}
-    with ThreadPoolExecutor(8) as pool:
+    with ThreadPoolExecutor(9) as pool:
+        basket=pool.submit(fred_batch,days)
         futures=[pool.submit(work,p) for p in wanted]
         if os.getenv("TS_TOKEN"):
             data["SPX"]["Tushare"]=work(("SPX","Tushare"))
+        fred=basket.result()
+        for k,v in fred.items():
+            if v:
+                data[k]["FRED"]=v
+            else:
+                wanted.append((k,"FRED"))
+                futures.append(pool.submit(work,(k,"FRED")))
         for (k,s),future in zip(wanted,futures):
             data[k][s]=future.result()
     return data
