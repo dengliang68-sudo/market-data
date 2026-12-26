@@ -32,6 +32,12 @@ jobs:
           now = dt.datetime.now(ZoneInfo('Asia/Shanghai'))
           day = now.strftime('%Y%m%d')
           changed = subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD'],text=True).splitlines()
+          if changed == ['.github/workflows/am-early.yml']:
+              print('Collector check only. No publication.')
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                  print('dry=true',file=f)
+                  print('day=' + day,file=f)
+              raise SystemExit(0)
           if changed != [request.as_posix()] or os.environ['GITHUB_RUN_ATTEMPT'] != '1':
               print('Configuration check only. No data requested.')
               raise SystemExit(0)
@@ -43,6 +49,7 @@ jobs:
               print('AM file already present. Do not overwrite.')
               raise SystemExit(0)
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print('publish=true',file=f)
               print('day=' + day,file=f)
       - uses: actions/setup-python@v6
         if: steps.gate.outputs.day != ''
@@ -89,7 +96,7 @@ jobs:
                   if attempt: raise SystemExit('Incomplete AM. Leave scheduled fallback enabled.') from None
                   time.sleep(20)
       - name: Append only the two AM files
-        if: steps.gate.outputs.day != ''
+        if: steps.gate.outputs.day != '' && steps.gate.outputs.publish == 'true' && steps.gate.outputs.dry != 'true'
         env:
           DAY: ${{ steps.gate.outputs.day }}
         run: |
