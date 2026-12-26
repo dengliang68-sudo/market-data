@@ -1,0 +1,111 @@
+name: am-early
+on:
+  push:
+    branches: [main]
+    paths:
+      - cloud_triggers/am-request.json
+      - .github/workflows/am-early.yml
+permissions:
+  contents: write
+concurrency:
+  group: am-early
+  cancel-in-progress: false
+jobs:
+  collect:
+    if: github.repository == 'dengliang68-sudo/market-data' && github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 2
+      - name: Validate request and dates
+        id: gate
+        shell: python
+        run: |
+          import datetime as dt, os, pathlib, subprocess
+          from zoneinfo import ZoneInfo
+          root = pathlib.Path('reports')
+          request = pathlib.Path('cloud_triggers/am-request.json')
+          now = dt.datetime.now(ZoneInfo('Asia/Shanghai'))
+          day = now.strftime('%Y%m%d')
+          changed = subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD'],text=True).splitlines()
+          if changed != [request.as_posix()] or os.environ['GITHUB_RUN_ATTEMPT'] != '1':
+              print('Configuration check only. No data requested.')
+              raise SystemExit(0)
+          if now.weekday() > 4 or not 360 <= now.hour*60 + now.minute < 440:
+              raise SystemExit('Outside the collection window')
+          if request.is_symlink() or request.stat().st_size>128 or request.read_text().strip() != '{"session":"am","date":"' + day + '"}':
+              raise SystemExit('Expected only the fixed AM request for today')
+          if any((root / (day + '_am.' + ext)).exists() for ext in ('json','md')):
+              print('AM file already present. Do not overwrite.')
+              raise SystemExit(0)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              print('day=' + day,file=f)
+      - uses: actions/setup-python@v6
+        if: steps.gate.outputs.day != ''
+        with:
+          python-version: '3.11'
+      - if: steps.gate.outputs.day != ''
+        run: python -m pip install -r requirements.txt
+      - name: Run existing AM collector and validate public output
+        if: steps.gate.outputs.day != ''
+        shell: python
+        env:
+          DAY: ${{ steps.gate.outputs.day }}
+          TS_TOKEN: ${{ secrets.TS_TOKEN }}
+        run: |
+          import datetime as dt, json, os, pathlib, subprocess, sys, time, math
+          day = os.environ['DAY']
+          md, js = [pathlib.Path('reports', day+'_am.'+ext) for ext in ('md','json')]
+          def validate():
+              raw = js.read_text()
+              text = md.read_text()
+              if os.environ.get('TS_TOKEN') and os.environ['TS_TOKEN'] in raw+text:
+                  raise ValueError('unexpected content')
+              if '获取失败' in text or '生成时间 '+dt.datetime.strptime(day, '%Y%m%d').date().isoformat() not in text:
+                  raise ValueError('missing data')
+              o = json.loads(raw)
+              if set(o) != {'hk','us_index_fund'} or len(o['hk']) != 2 or {x['name'] for x in o['hk']} != {'恒生指数','恒生科技'}:
+                  raise ValueError('incomplete panel')
+              p = o['us_index_fund']
+              for row in [p['spx'],p['ndx'],*o['hk']]:
+                  if not math.isfinite(row['close']) or row['close'] <= 0 or not math.isfinite(row['pct']):
+                      raise ValueError('invalid close')
+              for v in [p['vix'],p['us10y']]:
+                  if not math.isfinite(v): raise ValueError('invalid value')
+              dates=[p['spx']['date'],p['ndx']['date'],p['vix_date'],p['us10y_date']]+[x['date'] for x in o['hk']]
+              if any(not 1 <= (dt.datetime.strptime(day,'%Y%m%d').date()-dt.date.fromisoformat(d)).days <= 14 for d in dates):
+                  raise ValueError('invalid source date')
+              print('SPX NDX VIX US10Y HSI HKTECH observation dates:', *dates)
+          for attempt in range(2):
+              try:
+                  subprocess.run([sys.executable,'run_review.py','--session','am'],check=True,timeout=210,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                  validate()
+                  break
+              except Exception:
+                  if attempt: raise SystemExit('Incomplete AM. Leave scheduled fallback enabled.') from None
+                  time.sleep(20)
+      - name: Append only the two AM files
+        if: steps.gate.outputs.day != ''
+        env:
+          DAY: ${{ steps.gate.outputs.day }}
+        run: |
+          set -euo pipefail
+          test "$(date +%Y%m%d)" = "$DAY"
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -- "reports/${DAY}_am.md" "reports/${DAY}_am.json"
+          test "$(git diff --cached --name-only | wc -l)" -eq 2
+          git commit -m "AM data $DAY"
+          git fetch origin main
+          for ext in md json; do
+            if git cat-file -e "FETCH_HEAD:reports/${DAY}_am.$ext" 2>/dev/null; then
+              echo "Concurrent report detected. No overwrite."
+              exit 0
+            fi
+          done
+          git rebase FETCH_HEAD
+          git push origin HEAD:main
