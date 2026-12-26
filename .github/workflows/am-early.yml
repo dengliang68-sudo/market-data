@@ -5,6 +5,7 @@ on:
     paths:
       - cloud_triggers/am-request.json
       - .github/workflows/am-early.yml
+      - am_closes.py
 permissions:
   contents: write
 concurrency:
@@ -14,7 +15,7 @@ jobs:
   collect:
     if: github.repository == 'dengliang68-sudo/market-data' && github.event.deleted == false
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 10
     env:
       TZ: Asia/Shanghai
     steps:
@@ -32,21 +33,26 @@ jobs:
           now = dt.datetime.now(ZoneInfo('Asia/Shanghai'))
           day = now.strftime('%Y%m%d')
           changed = subprocess.check_output(['git','diff','--name-only','HEAD^','HEAD'],text=True).splitlines()
-          if changed == ['.github/workflows/am-early.yml']:
-              print('Collector check only. No publication.')
+          if set(changed) <= {'.github/workflows/am-early.yml','am_closes.py'}:
+              print('Live fetch check only. Publication disabled.')
               with open(os.environ['GITHUB_OUTPUT'],'a') as f:
                   print('dry=true',file=f)
                   print('day=' + day,file=f)
               raise SystemExit(0)
           if changed != [request.as_posix()] or os.environ['GITHUB_RUN_ATTEMPT'] != '1':
-              print('Configuration check only. No data requested.')
               raise SystemExit(0)
-          if now.weekday() > 4 or not 360 <= now.hour*60 + now.minute < 440:
+          minute=now.hour*60 + now.minute
+          if now.weekday() > 4 or not 360 <= minute < 444:
               raise SystemExit('Outside the collection window')
-          if request.is_symlink() or request.stat().st_size>128 or request.read_text().strip() != '{"session":"am","date":"' + day + '"}':
-              raise SystemExit('Expected only the fixed AM request for today')
-          if any((root / (day + '_am.' + ext)).exists() for ext in ('json','md')):
-              print('AM file already present. Do not overwrite.')
+          if request.is_symlink() or request.stat().st_size>128:
+              raise SystemExit('Invalid request')
+          first='{"session":"am","date":"' + day + '"}'
+          retry=first[:-1]+',"retry":1}'
+          entry=request.read_text().strip()
+          if entry not in (first,retry) or (entry==retry and minute<420):
+              raise SystemExit('Expected fixed morning request for today')
+          if (root/(day+'_us_close.json')).exists():
+              print('Already collected')
               raise SystemExit(0)
           with open(os.environ['GITHUB_OUTPUT'],'a') as f:
               print('publish=true',file=f)
@@ -56,47 +62,21 @@ jobs:
         with:
           python-version: '3.11'
       - if: steps.gate.outputs.day != ''
-        run: python -m pip install -r requirements.txt
-      - name: Run existing AM collector and validate public output
+        run: python -m pip install -r requirements.txt exchange-calendars==4.13.3
+      - name: Fetch and verify the last completed cash session
         if: steps.gate.outputs.day != ''
-        shell: python
         env:
           DAY: ${{ steps.gate.outputs.day }}
           TS_TOKEN: ${{ secrets.TS_TOKEN }}
         run: |
-          import datetime as dt, json, os, pathlib, subprocess, sys, time, math
-          day = os.environ['DAY']
-          md, js = [pathlib.Path('reports', day+'_am.'+ext) for ext in ('md','json')]
-          def validate():
-              raw = js.read_text()
-              text = md.read_text()
-              if os.environ.get('TS_TOKEN') and os.environ['TS_TOKEN'] in raw+text:
-                  raise ValueError('unexpected content')
-              if '获取失败' in text or '生成时间 '+dt.datetime.strptime(day, '%Y%m%d').date().isoformat() not in text:
-                  raise ValueError('missing data')
-              o = json.loads(raw)
-              if set(o) != {'hk','us_index_fund'} or len(o['hk']) != 2 or {x['name'] for x in o['hk']} != {'恒生指数','恒生科技'}:
-                  raise ValueError('incomplete panel')
-              p = o['us_index_fund']
-              for row in [p['spx'],p['ndx'],*o['hk']]:
-                  if not math.isfinite(row['close']) or row['close'] <= 0 or not math.isfinite(row['pct']):
-                      raise ValueError('invalid close')
-              for v in [p['vix'],p['us10y']]:
-                  if not math.isfinite(v): raise ValueError('invalid value')
-              dates=[p['spx']['date'],p['ndx']['date'],p['vix_date'],p['us10y_date']]+[x['date'] for x in o['hk']]
-              if any(not 1 <= (dt.datetime.strptime(day,'%Y%m%d').date()-dt.date.fromisoformat(d)).days <= 14 for d in dates):
-                  raise ValueError('invalid source date')
-              print('SPX NDX VIX US10Y HSI HKTECH observation dates:', *dates)
-          for attempt in range(2):
-              try:
-                  subprocess.run([sys.executable,'run_review.py','--session','am'],check=True,timeout=210,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-                  validate()
-                  break
-              except Exception:
-                  if attempt: raise SystemExit('Incomplete AM. Leave scheduled fallback enabled.') from None
-                  time.sleep(20)
-      - name: Append only the two AM files
-        if: steps.gate.outputs.day != '' && steps.gate.outputs.publish == 'true' && steps.gate.outputs.dry != 'true'
+          set -euo pipefail
+          for n in 1 2 3; do
+            if timeout 100s python -B -u am_closes.py; then exit 0; fi
+            if [ "$n" = 3 ]; then exit 1; fi
+            sleep 25
+          done
+      - name: Publish new public files only
+        if: steps.gate.outputs.publish == 'true' && steps.gate.outputs.dry != 'true'
         env:
           DAY: ${{ steps.gate.outputs.day }}
         run: |
@@ -104,15 +84,16 @@ jobs:
           test "$(date +%Y%m%d)" = "$DAY"
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
-          git add -- "reports/${DAY}_am.md" "reports/${DAY}_am.json"
-          test "$(git diff --cached --name-only | wc -l)" -eq 2
-          git commit -m "AM data $DAY"
+          us="reports/${DAY}_us_close.json"
+          md="reports/${DAY}_am.md"
+          js="reports/${DAY}_am.json"
+          test -s "$us"
           git fetch origin main
-          for ext in md json; do
-            if git cat-file -e "FETCH_HEAD:reports/${DAY}_am.$ext" 2>/dev/null; then
-              echo "Concurrent report detected. No overwrite."
-              exit 0
-            fi
-          done
+          if git cat-file -e "FETCH_HEAD:$us" 2>/dev/null; then exit 0; fi
+          git add -- "$us"
+          if test -s "$js" && test -s "$md" && ! git cat-file -e "FETCH_HEAD:$md" 2>/dev/null && ! git cat-file -e "FETCH_HEAD:$js" 2>/dev/null; then
+            git add -- "$md" "$js"
+          fi
+          git commit -m "AM verified index closes $DAY"
           git rebase FETCH_HEAD
           git push origin HEAD:main
