@@ -23,6 +23,8 @@ YAHOO = {"SPX":"GSPC","NDX":"NDX","VIX":"VIX"}
 PRIMARY = {"SPX":"Cboe","NDX":"Nasdaq","VIX":"Cboe"}
 OUT = Path("reports")
 URL = {
+    "CNBC":"https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=.VIX&requestMethod=itv&output=json",
+    "Investing":"https://www.investing.com/indices/volatility-s-p-500-historical-data?cid=1096487",
     "Cboe":"https://cdn.cboe.com/api/global/us_indices/daily_prices/{}_History.csv",
     "Nasdaq":"https://indexes.nasdaqomx.com/Index/History/NDX",
     "Yahoo":"https://query1.finance.yahoo.com/v8/finance/chart/%5E{}?range=2y&interval=1d",
@@ -47,6 +49,27 @@ def sessions(now):
     return [d.date().isoformat() for d in days]
 
 def parse(k,s,raw):
+    if s=="CNBC":
+        q=json.loads(raw)["FormattedQuoteResult"]["FormattedQuote"][0]
+        if k!="VIX" or q["symbol"]!=".VIX" or q["type"]!="INDEX" or int(q["code"])!=0:
+            raise ValueError("Wrong CNBC instrument")
+        stamp=q["last_time"]
+        if len(stamp)==10:
+            day=dt.date.fromisoformat(stamp)
+        else:
+            t=dt.datetime.fromisoformat(stamp)
+            if t.tzinfo is None or t.astimezone(NY).time()<dt.time(16,14):
+                raise ValueError("Incomplete VIX quote")
+            day=t.astimezone(NY).date()
+        return {day.isoformat():float(q["last"])}
+    if s=="Investing":
+        # The default instrument is a CFD. Only accept the CBOE index history.
+        if (k!="VIX" or '"instrumentId":"1096487","currentContentView":"historical-data"' not in raw
+            or not re.search(r'"path":"/indices/volatility-s-p-500\?cid=1096487","isOpen":false,"isParent":false,"type":"index","isCfd":false',raw)):
+            raise ValueError("Not closed VIX spot history")
+        rows=re.findall(r'<time\s+dateTime="([A-Z][a-z]{2} \d{1,2}, \d{4})"[^>]*>[^<]+</time>\s*</td>\s*<td\b[^>]*>\s*([\d.,]+)\s*</td>',raw)
+        if not rows:raise ValueError("No dated VIX history")
+        return {dt.datetime.strptime(d,"%b %d, %Y").date().isoformat():float(v.replace(",","")) for d,v in rows}
     if s=="Nasdaq":
         if k!="NDX" or not re.search(r'<title>[^<]*\bNDX\b',raw,re.I):
             raise ValueError("NDX identity")
@@ -114,7 +137,7 @@ def fred_batch(days):
 
 def collect(days):
     wanted=[(k,s) for k,primary in PRIMARY.items() for s in (primary,"Yahoo")]
-    wanted.extend([("SPX","Tencent"),("NDX","Tencent")])
+    wanted.extend([("VIX","CNBC"),("VIX","Investing"),("SPX","Tencent"),("NDX","Tencent")])
     data={k:{} for k in FRED}
     def work(pair):
         k,s=pair
@@ -143,7 +166,7 @@ def collect(days):
 def choose(k,feeds,days):
     target=days[-1]
     prices={s:d[target] for s,d in feeds.items() if target in d}
-    prefs=[PRIMARY[k],"Yahoo","Tencent","Tushare","FRED"]
+    prefs=[PRIMARY[k],"Yahoo","CNBC","Investing","Tencent","Tushare","FRED"]
     if not any(s!="FRED" for s in prices):
         raise ValueError(k+" no current non-FRED close")
     counts={s:sum(abs(p-q)<=0.010001 for q in prices.values()) for s,p in prices.items()}
@@ -162,6 +185,7 @@ def choose(k,feeds,days):
               "latest_dates":{s:max(d,default=None) for s,d in feeds.items()},
               "fred_status":("MATCH" if "FRED" in agree else "CONFLICT" if "FRED" in prices else "LAG" if fd else "UNAVAILABLE"),
               "fred_date":fd,"fred_close":fred.get(fd)}
+    if k=="VIX":evidence["quotes"]=prices
     # Match the most recent overlapping date separately when FRED trails.
     for t in reversed(days[-12:]):
         if t in fred:
