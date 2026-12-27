@@ -1,0 +1,140 @@
+{
+ "schema": "market.am.2",
+ "day": "20261228",
+ "target_session": "2026-12-24",
+ "generated_bjt": "2026-12-28T06:16:36+08:00",
+ "us_index_fund": {
+  "spx": {
+   "date": "2026-12-24",
+   "close": 7430.93,
+   "pct": 0.71,
+   "high_52w": 7818.93,
+   "drawdown_52w": -4.96,
+   "vs_ma50": 0.34,
+   "vs_ma200": 0.54,
+   "ret_12m": 7.2
+  },
+  "ndx": {
+   "date": "2026-12-24",
+   "close": 28003.51,
+   "pct": 0.5,
+   "high_52w": 31224.69,
+   "drawdown_52w": -10.32,
+   "vs_ma50": 1.26,
+   "vs_ma200": -1.04,
+   "ret_12m": 9.1
+  },
+  "vix": 14.82,
+  "vix_date": "2026-12-24",
+  "us10y": 5.02,
+  "us10y_date": "2026-12-22",
+  "temperature": "中性",
+  "drawdown_tiers_reached": [],
+  "overheat_partial": {
+   "12个月涨幅>30%": false,
+   "跌破200日线": false
+  }
+ },
+ "checks": {
+  "SPX": {
+   "date": "2026-12-24",
+   "close": 7430.93,
+   "source": "Cboe",
+   "agree": [
+    "Tushare",
+    "Cboe",
+    "Yahoo",
+    "Tencent"
+   ],
+   "other_values": {},
+   "latest_dates": {
+    "Tushare": "2026-12-24",
+    "FRED": "2026-12-23",
+    "Cboe": "2026-12-24",
+    "Yahoo": "2026-12-24",
+    "Tencent": "2026-12-24"
+   },
+   "fred_status": "LAG",
+   "fred_date": "2026-12-23",
+   "fred_close": 7378.44,
+   "fred_overlap": {
+    "date": "2026-12-23",
+    "source": "Cboe",
+    "delta": 0.0
+   }
+  },
+  "NDX": {
+   "date": "2026-12-24",
+   "close": 28003.51,
+   "source": "Nasdaq",
+   "agree": [
+    "FRED",
+    "Nasdaq",
+    "Yahoo",
+    "Tencent"
+   ],
+   "other_values": {},
+   "latest_dates": {
+    "FRED": "2026-12-24",
+    "Nasdaq": "2026-12-24",
+    "Yahoo": "2026-12-24",
+    "Tencent": "2026-12-24"
+   },
+   "fred_status": "MATCH",
+   "fred_date": "2026-12-24",
+   "fred_close": 28003.51,
+   "fred_overlap": {
+    "date": "2026-12-24",
+    "source": "Nasdaq",
+    "delta": 0.0
+   }
+  },
+  "VIX": {
+   "date": "2026-12-24",
+   "close": 14.82,
+   "source": "Cboe",
+   "agree": [
+    "Cboe",
+    "Yahoo",
+    "CNBC",
+    "CNN"
+   ],
+   "other_values": {},
+   "latest_dates": {
+    "FRED": "2026-12-23",
+    "Cboe": "2026-12-24",
+    "Yahoo": "2026-12-24",
+    "CNBC": "2026-12-24",
+    "CNN": "2026-12-24"
+   },
+   "fred_status": "LAG",
+   "fred_date": "2026-12-23",
+   "fred_close": 15.68,
+   "quotes": {
+    "Cboe": 14.82,
+    "Yahoo": 14.82,
+    "CNBC": 14.82,
+    "CNN": 14.82
+   },
+   "fred_overlap": {
+    "date": "2026-12-23",
+    "source": "Cboe",
+    "delta": 0.0
+   }
+  }
+ },
+ "hk": [
+  {
+   "name": "恒生指数",
+   "date": "20261224",
+   "close": 22697.41,
+   "pct": 0.46
+  },
+  {
+   "name": "恒生科技",
+   "date": "20261224",
+   "close": 3621.78,
+   "pct": 0.81
+  }
+ ]
+}
